@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Море — песочница воды</title>
+    <style>
+      html, body { margin: 0; height: 100%; overflow: hidden; background: #9ec3e6; font: 13px/1.35 -apple-system, 'Segoe UI', Roboto, sans-serif; color: #e9f1f7; }
+      canvas { display: block; }
+      #panel { position: fixed; top: 12px; right: 12px; width: 250px; padding: 12px 14px; border-radius: 12px; background: rgba(12, 28, 42, 0.62); backdrop-filter: blur(10px); user-select: none; }
+      #panel h1 { margin: 0 0 8px; font-size: 14px; font-weight: 600; letter-spacing: 0.02em; }
+      .row { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 7px 0; }
+      .row input[type='range'] { grid-column: 1 / 3; width: 100%; margin: 0; accent-color: #58c4dd; }
+      .row b { font-weight: 600; color: #9fe3f5; font-variant-numeric: tabular-nums; }
+      select, button { font: inherit; color: inherit; background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 7px; padding: 5px 8px; cursor: pointer; }
+      select { width: 100%; }
+      select option { color: #111; }
+      button:hover { background: rgba(255, 255, 255, 0.2); }
+      .btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+      .sep { height: 1px; background: rgba(255, 255, 255, 0.14); margin: 10px 0; }
+      #hint { position: fixed; left: 12px; bottom: 12px; padding: 7px 11px; border-radius: 9px; background: rgba(12, 28, 42, 0.55); backdrop-filter: blur(8px); }
+      #fps { position: fixed; left: 12px; top: 12px; padding: 4px 9px; border-radius: 8px; background: rgba(12, 28, 42, 0.55); font-variant-numeric: tabular-nums; }
+      #err { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: #123; padding: 30px; text-align: center; font-size: 16px; }
+    </style>
+  </head>
+  <body>
+    <div id="fps">— fps</div>
+    <div id="panel">
+      <h1>Море</h1>
+      <div class="row"><span>Ветер</span><b id="windV"></b><input id="wind" type="range" min="0" max="25" step="0.5" value="8" /></div>
+      <div class="row"><span>Направление ветра</span><b id="dirV"></b><input id="dir" type="range" min="-60" max="60" step="1" value="15" /></div>
+      <div class="row"><span>Высота волн</span><b id="swellV"></b><input id="swell" type="range" min="0" max="2" step="0.05" value="1" /></div>
+      <div class="sep"></div>
+      <div class="row" style="grid-template-columns: 1fr"><span>Что бросаем (клик по сцене)</span>
+        <select id="kind">
+          <option value="concrete">Бетонный куб</option>
+          <option value="crate">Деревянный ящик</option>
+          <option value="ball">Надувной мяч</option>
+          <option value="stone">Каменный шар</option>
+          <option value="log">Бревно</option>
+          <option value="random">Случайный предмет</option>
+        </select>
+      </div>
+      <div class="row"><span>Размер</span><b id="sizeV"></b><input id="size" type="range" min="0.5" max="3.5" step="0.1" value="2" /></div>
+      <div class="row"><span>Высота сброса</span><b id="dropV"></b><input id="drop" type="range" min="3" max="40" step="1" value="14" /></div>
+      <div class="btns">
+        <button id="pause">Пауза</button>
+        <button id="clear">Убрать брошенное</button>
+        <button id="reset">Сброс</button>
+      </div>
+    </div>
+    <div id="hint">Клик — бросить предмет · ЛКМ-перетаскивание — вращать · ПКМ — двигать · колесо — зум</div>
+    <div id="err"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
