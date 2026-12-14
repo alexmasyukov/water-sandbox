@@ -1,317 +1,349 @@
-import * as THREE from 'three';
-import { FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
-import { NX, NZ, DX, LX, LZ, XMIN, XMAX, ZMIN, G, MAX_BODIES, NWAVES, GEN_WIDTH } from './config.js';
-import { NOISE_GLSL, SWELL_GLSL } from './glsl.js';
+import { DX, GX, GY, GZ, WATER_LEVEL, SPACING, RHO0, MAX_PARTICLES, MAX_BODIES, PADDLE_X, PADDLE_HALF, BREAKWATERS, TERRAIN_WGSL, terrainH, PARTICLE_MASS } from './config.js';
 
-const VERT = /* glsl */ `
-varying vec2 vUv;
-void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
-`;
+// Жидкость: MLS-MPM (частицы + сетка). Все величины в шейдере — в ячейках сетки и секундах.
+const C_SOUND = 12.0 / DX; // скорость звука, ячеек/с
+const GAMMA = 3.0;
+const STIFF = (C_SOUND * C_SOUND * RHO0) / GAMMA;
+const FS = 65536.0; // фикс. точка для атомарного накопления на сетке
 
-const COMMON = /* glsl */ `
-precision highp float;
-varying vec2 vUv;
-uniform sampler2D tS, tB, tBody;
-uniform vec2 texel;
-uniform vec4 dom;
-uniform float dt, dx, g, time, genX0, genX1;
-uniform int nBodies;
-const float EPS = 0.001;
-${NOISE_GLSL}
-${SWELL_GLSL}
-float genWeight(float x) {
-  float r = smoothstep(genX0, genX1 - 2.0, x);
-  return (1.0 - exp(-dt * 3.5)) * r;
+const WGSL = /* wgsl */ `
+const GX: i32 = ${GX}; const GY: i32 = ${GY}; const GZ: i32 = ${GZ};
+const DX: f32 = ${DX};
+const RHO0: f32 = ${RHO0};
+const STIFF: f32 = ${STIFF};
+const GAMMA: f32 = ${GAMMA};
+const GRAV: f32 = ${9.81 / DX};
+const VISC: f32 = 0.12;
+const FS: f32 = ${FS};
+
+struct U { dt: f32, time: f32, numP: u32, numB: u32, wind: vec2f, windK: f32, pad: f32 }
+struct Particle { pos: vec3f, foam: f32, vel: vec3f, rho: f32, c0: vec3f, c1: vec3f, c2: vec3f }
+struct CellA { m: atomic<i32>, px: atomic<i32>, py: atomic<i32>, pz: atomic<i32> }
+struct Body { r0: vec4f, r1: vec4f, r2: vec4f, pos: vec4f, half: vec4f, lin: vec4f, ang: vec4f }
+struct BodyF { fx: atomic<i32>, fy: atomic<i32>, fz: atomic<i32>, n: atomic<i32>, tx: atomic<i32>, ty: atomic<i32>, tz: atomic<i32>, pad: i32 }
+
+@group(0) @binding(0) var<uniform> u: U;
+@group(0) @binding(1) var<storage, read_write> P: array<Particle>;
+@group(0) @binding(2) var<storage, read_write> GA: array<CellA>;
+@group(0) @binding(3) var<storage, read_write> GF: array<vec4f>;
+@group(0) @binding(4) var<storage, read> B: array<Body>;
+@group(0) @binding(5) var<storage, read_write> BF: array<BodyF>;
+
+${TERRAIN_WGSL}
+
+fn gidx(c: vec3i) -> u32 { return u32((c.x * GY + c.y) * GZ + c.z); }
+
+fn terrainCells(p: vec3f) -> f32 { return terrainH(p.x * DX, p.z * DX) / DX; }
+fn terrainN(p: vec3f) -> vec3f {
+  let e = 0.5;
+  let hx = terrainCells(p + vec3f(e, 0.0, 0.0)) - terrainCells(p - vec3f(e, 0.0, 0.0));
+  let hz = terrainCells(p + vec3f(0.0, 0.0, e)) - terrainCells(p - vec3f(0.0, 0.0, e));
+  return normalize(vec3f(-hx, 2.0 * e, -hz));
 }
-// доля перекрытия водяного столба телом в точке p
-float bodyBlock(int k, vec2 p, float bot, float eta, out vec2 bv) {
-  vec4 b0 = texelFetch(tBody, ivec2(0, k), 0);
-  vec4 b1 = texelFetch(tBody, ivec2(1, k), 0);
-  vec4 b3 = texelFetch(tBody, ivec2(3, k), 0);
-  bv = b3.xy;
-  vec2 d = p - b0.xy;
-  float inside;
-  if (b3.w < 0.5) {
-    vec2 l = vec2(d.x * b1.z + d.y * b1.w, -d.x * b1.w + d.y * b1.z);
-    inside = step(abs(l.x), b1.x) * step(abs(l.y), b1.y);
-  } else {
-    inside = step(dot(d, d), b1.x * b1.x);
+
+fn sdLocal(p: vec3f, half: vec3f, kind: f32) -> f32 {
+  if (kind < 0.5) {
+    let q = abs(p) - half;
+    return length(max(q, vec3f(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+  } else if (kind < 1.5) {
+    return length(p) - half.x;
   }
-  if (inside < 0.5) return 0.0;
-  return (1.0 - exp(-dt * 25.0)) * clamp((min(eta, b0.w) - max(bot, b0.z)) / max(eta - bot, 0.05), 0.0, 1.0);
+  let d = vec2f(length(p.xz) - half.x, abs(p.y) - half.y);
+  return min(max(d.x, d.y), 0.0) + length(max(d, vec2f(0.0)));
 }
-`;
-
-// Шаг 1: скорости (полу-лагранжева адвекция + градиент уровня + трение + тела + ветер).
-const VEL_FRAG = /* glsl */ `
-${COMMON}
-uniform vec2 windVec;
-void main() {
-  vec4 s = texture2D(tS, vUv);
-  float b = texture2D(tB, vUv).r;
-  vec4 sR = texture2D(tS, vUv + vec2(texel.x, 0.0));
-  vec4 sL = texture2D(tS, vUv - vec2(texel.x, 0.0));
-  vec4 sT = texture2D(tS, vUv + vec2(0.0, texel.y));
-  vec4 sD = texture2D(tS, vUv - vec2(0.0, texel.y));
-  vec4 sRD = texture2D(tS, vUv + vec2(texel.x, -texel.y));
-  vec4 sLT = texture2D(tS, vUv + vec2(-texel.x, texel.y));
-  float bR = texture2D(tB, vUv + vec2(texel.x, 0.0)).r;
-  float bT = texture2D(tB, vUv + vec2(0.0, texel.y)).r;
-
-  float k = dt / dx;
-  // адвекция
-  float wAtU = 0.25 * (s.z + sR.z + sD.z + sRD.z);
-  float uAtW = 0.25 * (s.y + sL.y + sT.y + sLT.y);
-  float u = texture2D(tS, vUv - k * vec2(s.y, wAtU) * texel).y;
-  float w = texture2D(tS, vUv - k * vec2(uAtW, s.z) * texel).z;
-
-  float e = b + s.x, eR = bR + sR.x, eT = bT + sT.x;
-  u -= g * k * (eR - e);
-  w -= g * k * (eT - e);
-
-  // сухие ячейки и стенки
-  if (s.x <= EPS && sR.x <= EPS) u = 0.0;
-  else if (s.x <= EPS) u = (b >= eR) ? 0.0 : min(u, 0.0);
-  else if (sR.x <= EPS) u = (bR >= e) ? 0.0 : max(u, 0.0);
-  if (s.x <= EPS && sT.x <= EPS) w = 0.0;
-  else if (s.x <= EPS) w = (b >= eT) ? 0.0 : min(w, 0.0);
-  else if (sT.x <= EPS) w = (bT >= e) ? 0.0 : max(w, 0.0);
-
-  // донное трение
-  float hu = max(0.5 * (s.x + sR.x), 0.02), hw = max(0.5 * (s.x + sT.x), 0.02);
-  u /= 1.0 + dt * 0.012 * length(vec2(u, wAtU)) / hu;
-  w /= 1.0 + dt * 0.012 * length(vec2(uAtW, w)) / hw;
-
-  vec2 p = dom.xy + vUv * dom.zw;
-  vec2 pU = p + vec2(0.5 * dx, 0.0), pW = p + vec2(0.0, 0.5 * dx);
-
-  // порывы ветра: шум, бегущий по ветру, раскачивает мелкую волну
-  float W = length(windVec);
-  if (W > 0.01) {
-    vec2 wd = windVec / W;
-    vec2 q = p - wd * time * (2.0 + 0.25 * W);
-    float n = vnoise(q * 0.45) + 0.6 * vnoise(q * 1.1 + 9.0) - 0.8;
-    float gust = 0.6 + 0.8 * vnoise(p * 0.04 - wd * time * 0.25);
-    vec2 a = wd * n * gust * 0.02 * W * smoothstep(0.1, 1.0, s.x);
-    u += dt * a.x; w += dt * a.y;
-  }
-
-  // тела тормозят и увлекают воду
-  float bU = 0.5 * (b + bR), bW = 0.5 * (b + bT);
-  float etaU = 0.5 * (e + eR), etaW = 0.5 * (e + eT);
-  for (int i = 0; i < ${MAX_BODIES}; i++) {
-    if (i >= nBodies) break;
-    vec2 bv;
-    float f = bodyBlock(i, pU, bU, etaU, bv);
-    u = mix(u, bv.x, f);
-    f = bodyBlock(i, pW, bW, etaW, bv);
-    w = mix(w, bv.y, f);
-  }
-
-  // волнопродуктор у открытой границы
-  vec2 tv, tg;
-  swell(p, time, tv, tg);
-  float gw = genWeight(p.x);
-  u = mix(u, tv.x, gw); w = mix(w, tv.y, gw);
-
-  float vmax = 0.24 * dx / dt;
-  u = clamp(u, -vmax, vmax); w = clamp(w, -vmax, vmax);
-  if (vUv.x > 1.0 - texel.x) u = 0.0;
-  gl_FragColor = vec4(s.x, u, w, s.w);
+// расстояние до тела и внешняя нормаль (мировые)
+fn bodySD(b: Body, wp: vec3f, n: ptr<function, vec3f>) -> f32 {
+  let rel = wp - b.pos.xyz;
+  let lp = vec3f(dot(b.r0.xyz, rel), dot(b.r1.xyz, rel), dot(b.r2.xyz, rel));
+  let k = b.pos.w;
+  let d = sdLocal(lp, b.half.xyz, k);
+  let e = 0.35;
+  let g = vec3f(
+    sdLocal(lp + vec3f(e, 0.0, 0.0), b.half.xyz, k) - sdLocal(lp - vec3f(e, 0.0, 0.0), b.half.xyz, k),
+    sdLocal(lp + vec3f(0.0, e, 0.0), b.half.xyz, k) - sdLocal(lp - vec3f(0.0, e, 0.0), b.half.xyz, k),
+    sdLocal(lp + vec3f(0.0, 0.0, e), b.half.xyz, k) - sdLocal(lp - vec3f(0.0, 0.0, e), b.half.xyz, k));
+  let gl = g / max(length(g), 1e-5);
+  *n = b.r0.xyz * gl.x + b.r1.xyz * gl.y + b.r2.xyz * gl.z;
+  return d;
 }
-`;
 
-// Шаг 2: глубина (upwind-потоки), пена, вытеснение воды телами.
-const HEIGHT_FRAG = /* glsl */ `
-${COMMON}
-uniform float applyBodies, windSpeed;
-float kern(vec2 d, float r) {
-  float q = dot(d, d) / (r * r);
-  return q < 1.0 ? (1.0 - q) * 0.63662 / (r * r) : 0.0;
+@compute @workgroup_size(64)
+fn p2g1(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= u.numP) { return; }
+  let p = P[id.x];
+  let cell = vec3i(floor(p.pos));
+  let d = p.pos - (vec3f(cell) + 0.5);
+  var w = array<vec3f, 3>(0.5 * (0.5 - d) * (0.5 - d), 0.75 - d * d, 0.5 * (0.5 + d) * (0.5 + d));
+  let C = mat3x3f(p.c0, p.c1, p.c2);
+  for (var gx = 0; gx < 3; gx++) { for (var gy = 0; gy < 3; gy++) { for (var gz = 0; gz < 3; gz++) {
+    let wt = w[gx].x * w[gy].y * w[gz].z;
+    let cp = cell + vec3i(gx - 1, gy - 1, gz - 1);
+    let cd = vec3f(cp) + 0.5 - p.pos;
+    let mv = wt * (p.vel + C * cd);
+    let i = gidx(cp);
+    atomicAdd(&GA[i].m, i32(wt * FS));
+    atomicAdd(&GA[i].px, i32(mv.x * FS));
+    atomicAdd(&GA[i].py, i32(mv.y * FS));
+    atomicAdd(&GA[i].pz, i32(mv.z * FS));
+  } } }
 }
-void main() {
-  vec4 s = texture2D(tS, vUv);
-  vec4 sR = texture2D(tS, vUv + vec2(texel.x, 0.0));
-  vec4 sL = texture2D(tS, vUv - vec2(texel.x, 0.0));
-  vec4 sT = texture2D(tS, vUv + vec2(0.0, texel.y));
-  vec4 sD = texture2D(tS, vUv - vec2(0.0, texel.y));
-  float b = texture2D(tB, vUv).r;
-  float k = dt / dx;
-  float uL = vUv.x < texel.x ? 0.0 : sL.y;
-  float fR = s.y * (s.y > 0.0 ? s.x : sR.x);
-  float fL = uL * (uL > 0.0 ? sL.x : s.x);
-  float fT = s.z * (s.z > 0.0 ? s.x : sT.x);
-  float fD = sD.z * (sD.z > 0.0 ? sD.x : s.x);
-  float h = max(s.x - k * (fR - fL + fT - fD), 0.0);
 
-  // пена: переносится течением, рождается на обрушении (сильная конвергенция)
-  vec2 vc = 0.5 * vec2(s.y + uL, s.z + sD.z);
-  float foam = texture2D(tS, vUv - k * vc * texel).w;
-  float div = (s.y - uL + s.z - sD.z) / dx;
-  float speed = length(vc);
-  foam *= exp(-dt * mix(0.2, 0.7, smoothstep(0.3, 0.0, h)));
-  foam += dt * 3.0 * smoothstep(0.3, 1.8, -div) * smoothstep(0.02, 0.15, h);
-  foam += dt * 0.7 * smoothstep(1.2, 3.5, speed) * smoothstep(0.6, 0.05, h) * step(0.01, h);
+@compute @workgroup_size(64)
+fn p2g2(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= u.numP) { return; }
+  let p = P[id.x];
+  let cell = vec3i(floor(p.pos));
+  let d = p.pos - (vec3f(cell) + 0.5);
+  var w = array<vec3f, 3>(0.5 * (0.5 - d) * (0.5 - d), 0.75 - d * d, 0.5 * (0.5 + d) * (0.5 + d));
+  var rho = 0.0;
+  for (var gx = 0; gx < 3; gx++) { for (var gy = 0; gy < 3; gy++) { for (var gz = 0; gz < 3; gz++) {
+    let wt = w[gx].x * w[gy].y * w[gz].z;
+    rho += wt * f32(atomicLoad(&GA[gidx(cell + vec3i(gx - 1, gy - 1, gz - 1))].m)) / FS;
+  } } }
+  P[id.x].rho = rho;
+  let vol = 1.0 / max(rho, 0.2);
+  let pr = max(-0.1, STIFF * (pow(rho / RHO0, GAMMA) - 1.0));
+  let C = mat3x3f(p.c0, p.c1, p.c2);
+  var stress = VISC * (C + transpose(C));
+  stress[0][0] -= pr; stress[1][1] -= pr; stress[2][2] -= pr;
+  let term = stress * (-vol * 4.0 * u.dt);
+  for (var gx = 0; gx < 3; gx++) { for (var gy = 0; gy < 3; gy++) { for (var gz = 0; gz < 3; gz++) {
+    let wt = w[gx].x * w[gy].y * w[gz].z;
+    let cp = cell + vec3i(gx - 1, gy - 1, gz - 1);
+    let cd = vec3f(cp) + 0.5 - p.pos;
+    let mv = term * (wt * cd);
+    let i = gidx(cp);
+    atomicAdd(&GA[i].px, i32(mv.x * FS));
+    atomicAdd(&GA[i].py, i32(mv.y * FS));
+    atomicAdd(&GA[i].pz, i32(mv.z * FS));
+  } } }
+}
 
-  vec2 p = dom.xy + vUv * dom.zw;
-  vec2 tv, tg;
-  float te = swell(p, time, tv, tg);
-  // барашки при сильном ветре
-  float e = b + h;
-  float cap = smoothstep(9.0, 20.0, windSpeed) * smoothstep(0.25, 0.8, e) * smoothstep(0.55, 0.8, vnoise(p * 0.5 + time * 0.3));
-  foam += dt * 1.2 * cap;
+@compute @workgroup_size(64)
+fn grid(@builtin(global_invocation_id) id: vec3u) {
+  let i = id.x;
+  if (i >= u32(GX * GY * GZ)) { return; }
+  let m = f32(atomicLoad(&GA[i].m)) / FS;
+  if (m < 1e-4) { GF[i] = vec4f(0.0); return; }
+  var v = vec3f(f32(atomicLoad(&GA[i].px)), f32(atomicLoad(&GA[i].py)), f32(atomicLoad(&GA[i].pz))) / (FS * m);
+  v.y -= GRAV * u.dt;
+  let ci = vec3i(i32(i) / (GY * GZ), (i32(i) / GZ) % GY, i32(i) % GZ);
+  let wp = vec3f(ci) + 0.5;
 
-  if (applyBodies > 0.5) {
-    float dh = 0.0;
-    for (int i = 0; i < ${MAX_BODIES}; i++) {
-      if (i >= nBodies) break;
-      vec4 b0 = texelFetch(tBody, ivec2(0, i), 0);
-      vec4 b2 = texelFetch(tBody, ivec2(2, i), 0);
-      float r = texelFetch(tBody, ivec2(3, i), 0).z;
-      dh += b2.z * kern(p - b2.xy, r) - b2.w * kern(p - b0.xy, r) + (b2.w - b2.z) * kern(p - b0.xy, r * 2.2);
+  // твёрдые тела
+  for (var b = 0u; b < u.numB; b++) {
+    let body = B[b];
+    let rel = wp - body.pos.xyz;
+    if (dot(rel, rel) > body.half.w * body.half.w) { continue; }
+    var n: vec3f;
+    let sd = bodySD(body, wp, &n);
+    if (sd >= 0.0 && sd < 2.0) {
+      // оболочка вокруг тела: уровень воды и скорость потока для расчёта плавучести на CPU
+      atomicAdd(&BF[b].tx, i32(m * 16.0));
+      atomicAdd(&BF[b].fx, i32(m * v.x * 16.0)); atomicAdd(&BF[b].fy, i32(m * v.y * 16.0)); atomicAdd(&BF[b].fz, i32(m * v.z * 16.0));
+      if (m > 0.7 * RHO0 && n.y < 0.5) { atomicMax(&BF[b].ty, i32(wp.y * 256.0)); atomicAdd(&BF[b].n, 1); }
     }
-    if (h > EPS || dh < 0.0) {
-      h = max(h + dh, 0.0);
-      foam += smoothstep(0.006, 0.05, abs(dh));
+    if (sd < 0.0) {
+      // вода не втекает в тело
+      let vb = body.lin.xyz + cross(body.ang.xyz, rel);
+      var vr = v - vb;
+      let vn = dot(vr, n);
+      if (vn < 0.0) { vr -= n * vn; }
+      if (sd < -1.5) { vr = vec3f(0.0); }
+      v = vb + vr * 0.98;
     }
   }
 
-  float gw = genWeight(p.x);
-  h = mix(h, max(te - b, 0.0), gw);
-  gl_FragColor = vec4(h, s.y, s.z, clamp(foam, 0.0, 1.0));
+  // дно и берег: непротекание + трение о песок
+  let th = terrainCells(wp);
+  if (wp.y < th + 0.5) {
+    if (wp.y < th - 1.5) { v = vec3f(0.0); }
+    else {
+      let n = terrainN(wp);
+      let vn = dot(v, n);
+      if (vn < 0.0) {
+        let vt = v - n * vn;
+        let l = length(vt);
+        v = vt * max(0.0, 1.0 - 0.35 * (-vn) / max(l, 1e-4));
+      }
+      v *= 0.997;
+    }
+  }
+  // стенки бассейна
+  if (ci.x < 2) { v.x = max(v.x, 0.0); } if (ci.x > GX - 3) { v.x = min(v.x, 0.0); }
+  if (ci.y < 2) { v.y = max(v.y, 0.0); } if (ci.y > GY - 3) { v.y = min(v.y, 0.0); }
+  if (ci.z < 2) { v.z = max(v.z, 0.0); } if (ci.z > GZ - 3) { v.z = min(v.z, 0.0); }
+  GF[i] = vec4f(v, m);
+}
+
+@compute @workgroup_size(64)
+fn g2p(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= u.numP) { return; }
+  var p = P[id.x];
+  let cell = vec3i(floor(p.pos));
+  let d = p.pos - (vec3f(cell) + 0.5);
+  var w = array<vec3f, 3>(0.5 * (0.5 - d) * (0.5 - d), 0.75 - d * d, 0.5 * (0.5 + d) * (0.5 + d));
+  var v = vec3f(0.0);
+  var Bm = mat3x3f(vec3f(0.0), vec3f(0.0), vec3f(0.0));
+  for (var gx = 0; gx < 3; gx++) { for (var gy = 0; gy < 3; gy++) { for (var gz = 0; gz < 3; gz++) {
+    let wt = w[gx].x * w[gy].y * w[gz].z;
+    let cp = cell + vec3i(gx - 1, gy - 1, gz - 1);
+    let cd = vec3f(cp) + 0.5 - p.pos;
+    let wv = GF[gidx(cp)].xyz * wt;
+    v += wv;
+    Bm += mat3x3f(wv * cd.x, wv * cd.y, wv * cd.z);
+  } } }
+  Bm = Bm * 4.0;
+
+  // ветер действует на открытую поверхность и брызги
+  let expo = 1.0 - smoothstep(0.35, 0.9, p.rho / RHO0);
+  let dv = (u.wind - v.xz) * min(u.dt * u.windK * expo, 1.0);
+  v.x += dv.x; v.z += dv.y;
+
+  let sp = length(v);
+  let vmax = 0.7 / u.dt;
+  if (sp > vmax) { v *= vmax / sp; }
+  var x = p.pos + v * u.dt;
+
+  // страховка от проникновения: дно
+  let th = terrainCells(x);
+  if (x.y < th + 0.3) {
+    let n = terrainN(x);
+    x += n * (th + 0.3 - x.y) * n.y;
+    let vn = dot(v, n);
+    if (vn < 0.0) { v -= n * vn; }
+  }
+  // тела: выталкиваем частицы наружу
+  for (var b = 0u; b < u.numB; b++) {
+    let body = B[b];
+    let rel = x - body.pos.xyz;
+    if (dot(rel, rel) > body.half.w * body.half.w) { continue; }
+    var n: vec3f;
+    let sd = bodySD(body, x, &n);
+    if (sd < 0.3) {
+      x += n * min(0.3 - sd, 0.6);
+      let vb = body.lin.xyz + cross(body.ang.xyz, rel);
+      let vn = dot(v - vb, n);
+      if (vn < 0.0) { v -= n * vn; }
+    }
+  }
+  x = clamp(x, vec3f(2.0), vec3f(f32(GX) - 2.0, f32(GY) - 2.0, f32(GZ) - 2.0));
+
+  // пена: брызги, быстрые и сильно перемешиваемые частицы
+  let shear = length(Bm[0]) + length(Bm[1]) + length(Bm[2]);
+  let tgt = max(max(smoothstep(0.5, 0.2, p.rho / RHO0), smoothstep(28.0, 60.0, sp)), smoothstep(14.0, 40.0, shear));
+  p.foam = max(p.foam - u.dt * 0.55, tgt);
+  p.pos = x; p.vel = v;
+  p.c0 = Bm[0]; p.c1 = Bm[1]; p.c2 = Bm[2];
+  P[id.x] = p;
 }
 `;
 
-const WET_FRAG = /* glsl */ `
-precision highp float;
-varying vec2 vUv;
-uniform sampler2D tS, tWet;
-uniform float dt;
-void main() {
-  float h = texture2D(tS, vUv).x;
-  float wprev = texture2D(tWet, vUv).r;
-  gl_FragColor = vec4(max(wprev - dt * 0.035, smoothstep(0.002, 0.02, h)));
-}
-`;
+export class FluidSim {
+  constructor(device) {
+    this.device = device;
+    const S = GPUBufferUsage.STORAGE, C = GPUBufferUsage.COPY_DST, CS = GPUBufferUsage.COPY_SRC;
+    const cells = GX * GY * GZ;
+    this.particleBuf = device.createBuffer({ size: MAX_PARTICLES * 80, usage: S | C });
+    this.gridA = device.createBuffer({ size: cells * 16, usage: S | C });
+    this.gridF = device.createBuffer({ size: cells * 16, usage: S });
+    this.bodyBuf = device.createBuffer({ size: MAX_BODIES * 112, usage: S | C });
+    this.bodyF = device.createBuffer({ size: MAX_BODIES * 32, usage: S | C | CS });
+    this.uBuf = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | C });
+    this.staging = device.createBuffer({ size: MAX_BODIES * 32, usage: GPUBufferUsage.MAP_READ | C });
+    this.bodyData = new Float32Array(MAX_BODIES * 28);
+    this.uData = new ArrayBuffer(32);
+    this.numBodies = 0;
+    this.pending = false; this.needClear = true; this.accTime = 0;
+    this.onForces = null;
 
-const COPY_FRAG = /* glsl */ `
-precision highp float;
-varying vec2 vUv;
-uniform sampler2D tS;
-void main() { gl_FragColor = texture2D(tS, vUv); }
-`;
-
-export class WaterSim {
-  constructor(renderer, B) {
-    this.renderer = renderer;
-    this.B = B;
-    const rt = (type) => {
-      const t = new THREE.WebGLRenderTarget(NX, NZ, {
-        type, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
-        wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.RepeatWrapping, depthBuffer: false,
-      });
-      return t;
-    };
-    this.a = rt(THREE.FloatType);
-    this.b = rt(THREE.FloatType);
-    this.wetA = rt(THREE.UnsignedByteType);
-    this.wetB = rt(THREE.UnsignedByteType);
-
-    this.tB = new THREE.DataTexture(B, NX, NZ, THREE.RedFormat, THREE.FloatType);
-    this.tB.minFilter = this.tB.magFilter = THREE.LinearFilter;
-    this.tB.wrapS = THREE.ClampToEdgeWrapping; this.tB.wrapT = THREE.RepeatWrapping;
-    this.tB.needsUpdate = true;
-
-    this.bodyData = new Float32Array(4 * MAX_BODIES * 4);
-    this.tBody = new THREE.DataTexture(this.bodyData, 4, MAX_BODIES, THREE.RGBAFormat, THREE.FloatType);
-    this.tBody.minFilter = this.tBody.magFilter = THREE.NearestFilter;
-    this.tBody.needsUpdate = true;
-
-    this.waves = Array.from({ length: NWAVES }, () => new THREE.Vector4(1, 0, 1, 0));
-    this.wphase = Array.from({ length: NWAVES }, () => Math.random() * 6.283);
-    // глубина у открытой границы
-    let H = 0;
-    for (let j = 0; j < NZ; j++) H -= B[j * NX + NX - 4];
-    this.H = H / NZ;
-    this.c = Math.sqrt(G * this.H);
-
-    const u = (this.uniforms = {
-      tS: { value: null }, tB: { value: this.tB }, tBody: { value: this.tBody },
-      texel: { value: new THREE.Vector2(1 / NX, 1 / NZ) },
-      dom: { value: new THREE.Vector4(XMIN, ZMIN, LX, LZ) },
-      dt: { value: 0 }, dx: { value: DX }, g: { value: G }, time: { value: 0 },
-      genX0: { value: XMAX - GEN_WIDTH }, genX1: { value: XMAX },
-      nBodies: { value: 0 }, applyBodies: { value: 0 },
-      waves: { value: this.waves }, wphase: { value: this.wphase }, cOverH: { value: this.c / this.H },
-      windVec: { value: new THREE.Vector2() }, windSpeed: { value: 0 },
-      tWet: { value: null },
+    const layout = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
     });
-    const mk = (frag) => new THREE.ShaderMaterial({ vertexShader: VERT, fragmentShader: frag, uniforms: u, depthTest: false, depthWrite: false });
-    this.mVel = mk(VEL_FRAG); this.mHeight = mk(HEIGHT_FRAG); this.mWet = mk(WET_FRAG); this.mCopy = mk(COPY_FRAG);
-    this.quad = new FullScreenQuad(this.mCopy);
-
-    this.readBuf = new Float32Array(NX * NZ * 4);
-    this.field = { cur: new Float32Array(NX * NZ * 4), prev: new Float32Array(NX * NZ * 4), dt: 1 / 60, ready: false };
-    this.pending = false;
-    this.lastReadTime = 0;
+    const module = device.createShaderModule({ code: WGSL });
+    const pl = device.createPipelineLayout({ bindGroupLayouts: [layout] });
+    const mk = (entryPoint) => device.createComputePipeline({ layout: pl, compute: { module, entryPoint } });
+    this.pipes = { p2g1: mk('p2g1'), p2g2: mk('p2g2'), grid: mk('grid'), g2p: mk('g2p') };
+    this.bind = device.createBindGroup({
+      layout,
+      entries: [this.uBuf, this.particleBuf, this.gridA, this.gridF, this.bodyBuf, this.bodyF].map((buffer, binding) => ({ binding, resource: { buffer } })),
+    });
     this.reset();
   }
 
   reset() {
-    const init = new Float32Array(NX * NZ * 4);
-    for (let i = 0; i < NX * NZ; i++) init[i * 4] = Math.max(0, -this.B[i]);
-    const t = new THREE.DataTexture(init, NX, NZ, THREE.RGBAFormat, THREE.FloatType);
-    t.needsUpdate = true;
-    this.uniforms.tS.value = t;
-    this._pass(this.mCopy, this.a);
-    this._pass(this.mCopy, this.b);
-    t.dispose();
-    this.field.cur.set(init); this.field.prev.set(init);
+    const sp = SPACING, data = new Float32Array(MAX_PARTICLES * 20);
+    let n = 0;
+    const inBreakwater = (x, y, z) => BREAKWATERS.some((w) => {
+      const dx = x - w.c[0], dz = z - w.c[2], c = Math.cos(w.yaw), s = Math.sin(w.yaw);
+      return Math.abs(dx * c + dz * s) < w.h[0] + 0.06 && Math.abs(-dx * s + dz * c) < w.h[2] + 0.06 && Math.abs(y - w.c[1]) < w.h[1] + 0.06;
+    });
+    const xMax = (PADDLE_X - PADDLE_HALF - 0.12) / DX;
+    for (let x = 2.5; x < xMax && n < MAX_PARTICLES; x += sp)
+      for (let z = 2.4; z < GZ - 2.4; z += sp) {
+        const th = terrainH(x * DX, z * DX) / DX;
+        for (let y = th + 0.45; y < WATER_LEVEL / DX; y += sp) {
+          if (inBreakwater(x * DX, y * DX, z * DX) || n >= MAX_PARTICLES) continue;
+          const k = n * 20, j = () => (Math.random() - 0.5) * 0.25;
+          data[k] = x + j(); data[k + 1] = y + j(); data[k + 2] = z + j();
+          n++;
+        }
+      }
+    this.numParticles = n;
+    this.device.queue.writeBuffer(this.particleBuf, 0, data, 0, n * 20);
+    this.needClear = true; this.accTime = 0;
   }
 
-  _pass(mat, target) {
-    this.quad.material = mat;
-    this.renderer.setRenderTarget(target);
-    this.quad.render(this.renderer);
+  setBodies(count) {
+    this.numBodies = count;
+    this.device.queue.writeBuffer(this.bodyBuf, 0, this.bodyData, 0, Math.max(count, 1) * 28);
   }
 
-  step(n, dt, time, nBodies, wind) {
-    const u = this.uniforms, r = this.renderer;
-    u.dt.value = dt; u.nBodies.value = nBodies;
-    u.windVec.value.set(wind.x, wind.z); u.windSpeed.value = Math.hypot(wind.x, wind.z);
-    this.tBody.needsUpdate = true;
+  // n подшагов; wind — м/с
+  step(encoder, n, dt, time, wind) {
+    const dv = new DataView(this.uData);
+    dv.setFloat32(0, dt, true); dv.setFloat32(4, time, true);
+    dv.setUint32(8, this.numParticles, true); dv.setUint32(12, this.numBodies, true);
+    dv.setFloat32(16, wind.x / DX, true); dv.setFloat32(20, wind.z / DX, true);
+    dv.setFloat32(24, 0.05 + 0.035 * Math.hypot(wind.x, wind.z), true);
+    this.device.queue.writeBuffer(this.uBuf, 0, this.uData);
+    if (this.needClear) { encoder.clearBuffer(this.bodyF); this.needClear = false; this.accTime = 0; }
+    const pg = Math.ceil(this.numParticles / 64), gg = Math.ceil((GX * GY * GZ) / 64);
     for (let i = 0; i < n; i++) {
-      u.time.value = time + i * dt;
-      u.tS.value = this.a.texture;
-      this._pass(this.mVel, this.b);
-      u.tS.value = this.b.texture;
-      u.applyBodies.value = i === 0 ? 1 : 0;
-      this._pass(this.mHeight, this.a);
+      encoder.clearBuffer(this.gridA);
+      const pass = encoder.beginComputePass();
+      pass.setBindGroup(0, this.bind);
+      pass.setPipeline(this.pipes.p2g1); pass.dispatchWorkgroups(pg);
+      pass.setPipeline(this.pipes.p2g2); pass.dispatchWorkgroups(pg);
+      pass.setPipeline(this.pipes.grid); pass.dispatchWorkgroups(gg);
+      pass.setPipeline(this.pipes.g2p); pass.dispatchWorkgroups(pg);
+      pass.end();
     }
-    if (n > 0) {
-      u.dt.value = dt * n;
-      u.tS.value = this.a.texture; u.tWet.value = this.wetA.texture;
-      this._pass(this.mWet, this.wetB);
-      [this.wetA, this.wetB] = [this.wetB, this.wetA];
+    this.accTime += n * dt;
+    if (!this.pending) {
+      encoder.copyBufferToBuffer(this.bodyF, 0, this.staging, 0, MAX_BODIES * 32);
+      this.copied = true; this.copiedTime = this.accTime;
+      this.needClear = true;
     }
-    r.setRenderTarget(null);
   }
 
-  get texture() { return this.a.texture; }
-  get wetTexture() { return this.wetA.texture; }
-
-  // асинхронное чтение состояния воды на CPU (для плавучести)
-  readback(now) {
-    if (this.pending) return;
-    this.pending = true;
-    this.renderer.readRenderTargetPixelsAsync(this.a, 0, 0, NX, NZ, this.readBuf).then(() => {
-      const f = this.field;
-      const tmp = f.prev; f.prev = f.cur; f.cur = tmp;
-      f.cur.set(this.readBuf);
-      f.dt = Math.max(now - this.lastReadTime, 1 / 240);
-      this.lastReadTime = now;
-      f.ready = true;
+  // вызвать после submit: читает накопленные импульсы воды на тела
+  afterSubmit() {
+    if (!this.copied) return;
+    this.copied = false; this.pending = true;
+    const T = this.copiedTime;
+    this.staging.mapAsync(GPUMapMode.READ).then(() => {
+      const a = new Int32Array(this.staging.getMappedRange().slice(0));
+      this.staging.unmap();
       this.pending = false;
+      this.onForces?.(a);
     }).catch(() => { this.pending = false; });
   }
 }
